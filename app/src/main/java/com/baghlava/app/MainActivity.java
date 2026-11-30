@@ -24,6 +24,8 @@ import android.text.TextWatcher;
 import android.text.style.BackgroundColorSpan;
 import android.util.Size;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
@@ -236,7 +238,8 @@ public class MainActivity extends Activity {
         try { type = Integer.parseInt(page); if (type < 0 || type >= TYPES.length) throw new Exception(); }
         catch (Exception e) { page = "home"; home(); return; }
 
-        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
+        ScrollView scroll = type == 3 ? new ZoomScroll() : new ScrollView(this);
+        scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         LinearLayout pageContent = column(); scroll.addView(pageContent);
         LinearLayout header = column(); header.setAlpha(1f);
@@ -507,6 +510,29 @@ public class MainActivity extends Activity {
         fontSize = Math.max(12, Math.min(36, fontSize + delta));
         prefs.edit().putInt("fontSize", fontSize).apply();
         for (TextView view : messageViews) view.setTextSize(fontSize);
+    }
+    private class ZoomScroll extends ScrollView {
+        private final ScaleGestureDetector detector;
+        ZoomScroll() {
+            super(MainActivity.this);
+            detector = new ScaleGestureDetector(MainActivity.this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                private float accumulated = 1f;
+                @Override public boolean onScaleBegin(ScaleGestureDetector gesture) {
+                    accumulated = 1f;
+                    return !locked;
+                }
+                @Override public boolean onScale(ScaleGestureDetector gesture) {
+                    accumulated *= gesture.getScaleFactor();
+                    if (accumulated > 1.08f) { changeSize(1); accumulated = 1f; }
+                    else if (accumulated < .92f) { changeSize(-1); accumulated = 1f; }
+                    return true;
+                }
+            });
+        }
+        @Override public boolean dispatchTouchEvent(MotionEvent event) {
+            detector.onTouchEvent(event);
+            return super.dispatchTouchEvent(event);
+        }
     }
     private String highlightKey(Uri uri) { return HIGHLIGHT_PREFIX + uri.toString(); }
     private void applySavedHighlights(Spannable text, Uri uri) {
