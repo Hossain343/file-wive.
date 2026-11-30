@@ -294,7 +294,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
             return null;
         } finally {
-            try { retriever.release(); } catch (RuntimeException ignored) {}
+            try { retriever.release(); } catch (Exception ignored) {}
         }
     }
     private Bitmap decodeImage(Uri source, int targetSize) {
