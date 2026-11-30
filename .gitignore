@@ -1,0 +1,8 @@
+# Gradle and Android build outputs
+.gradle/
+**/build/
+local.properties
+
+# IDE state
+.idea/
+*.iml
