@@ -44,7 +44,7 @@ jobs:
           result=$?
           cat gradle-build.log
           if [ "$result" -ne 0 ]; then
-            python3 -c 'from pathlib import Path; s=" | ".join(Path("gradle-build.log").read_text(errors="replace").splitlines()[-30:]); print("::error title=Gradle build details::" + s.replace("%", "%25"))'
+            python3 -c 'from pathlib import Path; import re; lines=Path("gradle-build.log").read_text(errors="replace").splitlines(); hits=[x for x in lines if re.search(r"FAILURE:|error|exception|could not|not found|cannot|failed|caused by:", x, re.I)]; s=" | ".join(hits[-40:] + lines[-8:])[-6000:]; print("::error title=Gradle build details::" + s.replace("%", "%25"))'
             exit "$result"
           fi
 
