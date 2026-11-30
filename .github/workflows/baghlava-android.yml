@@ -37,7 +37,16 @@ jobs:
           gradle-version: '8.9'
 
       - name: Build debug APK
-        run: gradle --no-daemon --stacktrace assembleDebug
+        shell: bash
+        run: |
+          set +e
+          gradle --no-daemon --stacktrace assembleDebug > gradle-build.log 2>&1
+          result=$?
+          cat gradle-build.log
+          if [ "$result" -ne 0 ]; then
+            python3 -c 'from pathlib import Path; s=" | ".join(Path("gradle-build.log").read_text(errors="replace").splitlines()[-30:]); print("::error title=Gradle build details::" + s.replace("%", "%25"))'
+            exit "$result"
+          fi
 
       - name: Verify APK and x86_64 compatibility
         shell: bash
