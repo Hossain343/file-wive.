@@ -16,10 +16,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.TextWatcher;
+import android.text.style.BackgroundColorSpan;
 import android.util.Size;
 import android.view.Gravity;
-import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
@@ -29,6 +33,9 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -52,10 +59,15 @@ public class MainActivity extends Activity {
     private final ExecutorService previewWorker = Executors.newFixedThreadPool(2);
     private final List<Item> files = new ArrayList<>();
     private final List<TextView> messageViews = new ArrayList<>();
+    private final List<EditDraft> editDrafts = new ArrayList<>();
     private SharedPreferences prefs;
     private Uri tree;
+    private EditText activeEditor;
+    private Item activeEditItem;
+    private TextView saveEditButton, lockButton;
+    private int activeSelectionStart = -1, activeSelectionEnd = -1;
     private String page = "home";
-    private boolean dark, locked, controls, scanning;
+    private boolean dark, locked, controls, scanning, savingEdits;
     private int fontSize, alignment;
     private float lineSpacing;
     private int bg, surface, ink, muted, accent, border, soft;
@@ -64,6 +76,9 @@ public class MainActivity extends Activity {
     private static final String[] TYPES = {"فیلم", "عکس", "ویس", "پیام"};
     private static final String[] SYMBOLS = {"▶", "▧", "♫", "✎"};
     private static final String[] DESCRIPTIONS = {"ویدیوهای شما", "لحظه‌های تصویری", "صداهای ذخیره‌شده", "متن‌ها و یادداشت‌ها"};
+    private static final String[] HIGHLIGHT_LABELS = {"زرد", "سبز", "آبی", "صورتی"};
+    private static final int[] HIGHLIGHT_COLORS = {0xFFFFF59D, 0xFFC8E6C9, 0xFFBBDEFB, 0xFFF8BBD0};
+    private static final String HIGHLIGHT_PREFIX = "highlight:";
     private static final Set<String> VIDEO = new HashSet<>(Arrays.asList("mp4", "mkv", "mov", "avi", "webm"));
     private static final Set<String> IMAGE = new HashSet<>(Arrays.asList("jpg", "jpeg", "png", "webp", "bmp", "tiff"));
     private static final Set<String> AUDIO = new HashSet<>(Arrays.asList("ogg", "oga", "opus", "mp3", "m4a", "wav", "flac", "aac"));
@@ -73,6 +88,16 @@ public class MainActivity extends Activity {
         String name;
         final int type;
         Item(Uri uri, String name, int type) { this.uri = uri; this.name = name; this.type = type; }
+    }
+    private static class EditDraft {
+        final Item item;
+        final EditText editor;
+        EditDraft(Item item, EditText editor) { this.item = item; this.editor = editor; }
+    }
+    private static class TextWrite {
+        final Uri uri;
+        final String name, value;
+        TextWrite(Uri uri, String name, String value) { this.uri = uri; this.name = name; this.value = value; }
     }
 
     @Override public void onCreate(Bundle state) {
@@ -131,7 +156,9 @@ public class MainActivity extends Activity {
     private void space(LinearLayout parent, int h) { View v = new View(this); parent.addView(v, new LinearLayout.LayoutParams(1, dp(h))); }
     private LinearLayout.LayoutParams widthWeight() { return new LinearLayout.LayoutParams(0, -2, 1); }
     private void render() {
-        colors(); messageViews.clear();
+        colors(); messageViews.clear(); editDrafts.clear();
+        activeEditor = null; activeEditItem = null; activeSelectionStart = -1; activeSelectionEnd = -1;
+        saveEditButton = null; lockButton = null;
         root = column(); root.setBackgroundColor(bg);
         // Insets keep content reachable on Android 15's edge-to-edge display.
         root.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -208,19 +235,55 @@ public class MainActivity extends Activity {
         int type;
         try { type = Integer.parseInt(page); if (type < 0 || type >= TYPES.length) throw new Exception(); }
         catch (Exception e) { page = "home"; home(); return; }
-        LinearLayout bar = row(); bar.setPadding(dp(20), dp(12), dp(20), dp(12));
-        bar.addView(action("→", false, () -> { page = "home"; render(); }));
-        LinearLayout title = column(); title.setPadding(dp(12), 0, dp(12), 0); title.addView(text(TYPES[type], 21, ink, true)); title.addView(text(count(type) + " فایل", 12, muted, false)); bar.addView(title, widthWeight());
-        if (type == 3) bar.addView(action(controls ? "تمام" : "ادیت", false, () -> { controls = !controls; render(); }));
-        else bar.addView(action("↻", false, this::scan));
-        root.addView(bar);
-        if (type == 3) messageToolbar();
-        ScrollView scroll = type == 3 ? new ZoomScroll() : new ScrollView(this);
-        scroll.setFillViewport(true); body = column(); body.setPadding(dp(20), dp(12), dp(20), dp(28)); scroll.addView(body); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout pageContent = column(); scroll.addView(pageContent);
+        LinearLayout header = column(); header.setAlpha(1f);
+        LinearLayout bar = row(); bar.setPadding(dp(16), dp(8), dp(16), dp(6));
+        bar.addView(toolbarButton("→", "بازگشت به صفحهٔ اصلی", this::goHomeFromCategory));
+        LinearLayout title = column(); title.setPadding(dp(12), 0, dp(12), 0);
+        title.addView(text(TYPES[type], 21, ink, true)); bar.addView(title, widthWeight());
+        if (type == 3) {
+            if (!controls) bar.addView(toolbarButton("↻", "به‌روزرسانی پیام‌ها", this::scan));
+            TextView editButton = action(controls ? "ذخیره" : "ادیت", true, () -> {
+                if (controls) saveMessageEdits(null);
+                else { controls = true; editDrafts.clear(); activeEditor = null; render(); }
+            });
+            editButton.setMinHeight(dp(48)); editButton.setContentDescription(controls ? "ذخیرهٔ پیام‌ها و خروج از ادیت" : "ویرایش پیام‌ها");
+            if (controls) { saveEditButton = editButton; editButton.setEnabled(!savingEdits); }
+            bar.addView(editButton);
+        } else {
+            bar.addView(toolbarButton("↻", "به‌روزرسانی فایل‌ها", this::scan));
+        }
+        header.addView(bar);
+        if (type == 3) messageToolbar(header);
+        pageContent.addView(header);
+        body = column(); body.setPadding(dp(20), dp(10), dp(20), dp(28)); pageContent.addView(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        scroll.setOnScrollChangeListener((view, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            float progress = Math.min(1f, Math.max(0f, scrollY / (float) dp(72)));
+            header.setAlpha(1f - progress);
+            header.setTranslationY(-dp(10) * progress);
+        });
+
         if (scanning) { empty("در حال بررسی فایل‌ها…", "کمی صبر کن."); return; }
-        if (tree == null) { empty("هنوز پوشه‌ای انتخاب نشده", "از تنظیمات، مسیر پوشه‌ی باقلوا را انتخاب کن."); return; }
+        if (tree == null) { empty("هنوز پوشه‌ای انتخاب نشده", "از تنظیمات، مسیر پوشهٔ باقلوا را انتخاب کن."); return; }
         if (count(type) == 0) { empty("اینجا هنوز خالی است", "فایلی در این دسته پیدا نشد."); return; }
         if (type == 3) loadMessages(); else for (Item item : files) if (item.type == type) fileCard(item);
+    }
+    private TextView toolbarButton(String icon, String description, Runnable callback) {
+        TextView button = action(icon, false, callback);
+        button.setTextSize(20); button.setPadding(dp(12), dp(12), dp(12), dp(12));
+        button.setMinWidth(dp(50)); button.setMinHeight(dp(50)); button.setContentDescription(description);
+        return button;
+    }
+    private void goHomeFromCategory() {
+        if (page.equals("3") && controls) {
+            saveMessageEdits(() -> { page = "home"; controls = false; render(); });
+        } else {
+            page = "home"; controls = false; render();
+        }
     }
     private void empty(String title, String subtitle) {
         space(body, 75); TextView a = text("✳", 34, accent, false); a.setGravity(Gravity.CENTER); body.addView(a); space(body, 15);
@@ -228,6 +291,7 @@ public class MainActivity extends Activity {
         TextView c = text(subtitle, 13, muted, false); c.setGravity(Gravity.CENTER); body.addView(c);
     }
     private void fileCard(Item item) {
+        int previewSize = item.type == 0 || item.type == 1 ? dp(108) : dp(72);
         LinearLayout card = row(); card.setPadding(dp(14), dp(14), dp(14), dp(14)); card.setBackground(shape(surface, border, 18));
         FrameLayout preview = new FrameLayout(this);
         preview.setBackground(shape(soft, Color.TRANSPARENT, 13)); preview.setClipToOutline(true);
@@ -242,17 +306,19 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.BOTTOM | Gravity.END);
         badgeParams.setMargins(0, 0, dp(5), dp(5)); preview.addView(playBadge, badgeParams);
         preview.setContentDescription("پیش‌نمایش " + item.name);
-        card.addView(preview, new LinearLayout.LayoutParams(dp(72), dp(72)));
+        card.addView(preview, new LinearLayout.LayoutParams(previewSize, previewSize));
         loadPreview(item, image, placeholder, playBadge);
 
         LinearLayout info = column(); info.setPadding(dp(12), 0, dp(12), 0);
-        LinearLayout nameRow = row(); TextView name = text(item.name, 15, ink, true); name.setMaxLines(2);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END); nameRow.addView(name, widthWeight());
+        TextView name = text(item.name, 16, ink, true); name.setMaxLines(2);
+        name.setLineSpacing(dp(2), 1f); name.setEllipsize(android.text.TextUtils.TruncateAt.END); info.addView(name);
+        space(info, 5);
+        info.addView(text(extension(item.name).toUpperCase(Locale.ROOT), 12, muted, false));
+        card.addView(info, widthWeight());
         TextView rename = action("✎", false, () -> renameFile(item));
-        rename.setPadding(dp(8), dp(7), dp(8), dp(7)); rename.setContentDescription("تغییر نام " + item.name);
-        nameRow.addView(rename); info.addView(nameRow);
-        info.addView(text(extension(item.name).toUpperCase(Locale.ROOT) + "  ·  لمس برای باز کردن", 11, muted, false));
-        card.addView(info, widthWeight()); card.addView(text("‹", 25, muted, false));
+        rename.setTextSize(20); rename.setPadding(dp(12), dp(12), dp(12), dp(12));
+        rename.setMinWidth(dp(50)); rename.setMinHeight(dp(50));
+        rename.setContentDescription("تغییر نام " + item.name); card.addView(rename);
         card.setOnClickListener(v -> open(item)); body.addView(card); space(body, 10);
     }
     private void loadPreview(Item item, ImageView image, TextView placeholder, TextView playBadge) {
@@ -272,7 +338,7 @@ public class MainActivity extends Activity {
         });
     }
     private Bitmap createPreview(int type, Uri source) {
-        int targetSize = dp(160);
+        int targetSize = dp(type == 0 || type == 1 ? 240 : 160);
         if (type == 1) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try { return getContentResolver().loadThumbnail(source, new Size(targetSize, targetSize), null); }
@@ -367,6 +433,7 @@ public class MainActivity extends Activity {
                     if (renamed == null) throw new IllegalStateException("Rename returned no document");
                     runOnUiThread(() -> {
                         if (isFinishing()) return;
+                        transferHighlights(previousUri, renamed);
                         item.uri = renamed; item.name = newName;
                         Collections.sort(files, Comparator.comparing(i -> i.name.toLowerCase(Locale.ROOT)));
                         dialog.dismiss(); render(); toast("نام فایل تغییر کرد.");
@@ -384,28 +451,179 @@ public class MainActivity extends Activity {
         }));
         dialog.show();
     }
-    private void messageToolbar() {
+    private void messageToolbar(LinearLayout parent) {
         LinearLayout wrap = column(); wrap.setPadding(dp(20), 0, dp(20), dp(8));
-        LinearLayout zoom = row(); zoom.addView(text("اندازه‌ی متن", 13, muted, true), widthWeight());
-        zoom.addView(action("−", false, () -> changeSize(-1))); gap(zoom); zoom.addView(action("+", false, () -> changeSize(1))); gap(zoom);
-        zoom.addView(action(locked ? "🔒 قفل" : "🔓 آزاد", false, () -> { locked = !locked; prefs.edit().putBoolean("locked", locked).apply(); render(); })); wrap.addView(zoom);
+        LinearLayout zoom = row(); zoom.addView(text("اندازهٔ متن", 12, muted, true), widthWeight());
+        zoom.addView(action("−", false, () -> changeSize(-1))); gap(zoom);
+        zoom.addView(action("+", false, () -> changeSize(1))); gap(zoom);
+        lockButton = action(locked ? "🔒 قفل" : "🔓 آزاد", false, this::toggleLock);
+        lockButton.setContentDescription(locked ? "باز کردن قفل اندازهٔ متن" : "قفل کردن اندازهٔ متن");
+        zoom.addView(lockButton); wrap.addView(zoom);
         if (controls) {
-            space(wrap, 8); LinearLayout options = row(); options.addView(action("چینش متن", false, () -> { alignment = (alignment + 1) % 3; prefs.edit().putInt("alignment", alignment).apply(); render(); })); gap(options);
-            options.addView(action("فاصله خطوط", false, () -> { lineSpacing = lineSpacing >= 1.9f ? 1.2f : lineSpacing + .2f; prefs.edit().putFloat("lineSpacing", lineSpacing).apply(); render(); }));
-            wrap.addView(options); space(wrap, 5); wrap.addView(text("برای ویرایش محتوا، دکمهٔ ویرایش هر پیام را بزن.", 11, muted, false));
+            space(wrap, 6);
+            LinearLayout options = row();
+            options.addView(action("چینش متن", false, this::cycleAlignment)); gap(options);
+            options.addView(action("فاصلهٔ خطوط", false, this::cycleLineSpacing));
+            wrap.addView(options);
+            space(wrap, 6);
+            LinearLayout highlights = row(); highlights.addView(text("هایلایت", 12, muted, true)); gap(highlights);
+            for (int i = 0; i < HIGHLIGHT_COLORS.length; i++) highlights.addView(highlightSwatch(i));
+            gap(highlights); highlights.addView(action("×", false, this::clearHighlight));
+            wrap.addView(highlights);
+            space(wrap, 3);
+            wrap.addView(text("متن را انتخاب کن و رنگ دلخواه را بزن.", 11, muted, false));
         }
-        root.addView(wrap);
+        parent.addView(wrap);
+    }
+    private TextView highlightSwatch(int index) {
+        TextView chip = text("A", 15, ink, true); chip.setGravity(Gravity.CENTER);
+        chip.setPadding(dp(7), dp(7), dp(7), dp(7)); chip.setMinWidth(dp(36)); chip.setMinHeight(dp(36));
+        chip.setBackground(shape(HIGHLIGHT_COLORS[index], border, 10));
+        chip.setContentDescription("هایلایت به رنگ " + HIGHLIGHT_LABELS[index]);
+        chip.setOnClickListener(v -> applyHighlight(HIGHLIGHT_COLORS[index])); return chip;
+    }
+    private void toggleLock() {
+        locked = !locked; prefs.edit().putBoolean("locked", locked).apply();
+        if (lockButton != null) {
+            lockButton.setText(locked ? "🔒 قفل" : "🔓 آزاد");
+            lockButton.setContentDescription(locked ? "باز کردن قفل اندازهٔ متن" : "قفل کردن اندازهٔ متن");
+        }
+    }
+    private void cycleAlignment() {
+        alignment = (alignment + 1) % 3; prefs.edit().putInt("alignment", alignment).apply();
+        for (TextView view : messageViews) view.setGravity(messageGravity());
+    }
+    private void cycleLineSpacing() {
+        lineSpacing = lineSpacing >= 1.9f ? 1.2f : lineSpacing + .2f;
+        prefs.edit().putFloat("lineSpacing", lineSpacing).apply();
+        for (TextView view : messageViews) view.setLineSpacing(0, lineSpacing);
+    }
+    private int messageGravity() {
+        return (alignment == 1 ? Gravity.CENTER : alignment == 2 ? Gravity.LEFT : Gravity.RIGHT) | Gravity.TOP;
     }
     private void gap(LinearLayout l) { l.addView(new View(this), new LinearLayout.LayoutParams(dp(7), 1)); }
-    private void changeSize(int delta) { if (locked) { toast("ابتدا قفل اندازه را باز کن."); return; } fontSize = Math.max(12, Math.min(36, fontSize + delta)); prefs.edit().putInt("fontSize", fontSize).apply(); for (TextView v : messageViews) v.setTextSize(fontSize); }
-    private class ZoomScroll extends ScrollView {
-        final ScaleGestureDetector detector;
-        ZoomScroll() { super(MainActivity.this); detector = new ScaleGestureDetector(MainActivity.this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            float accumulated = 1;
-            @Override public boolean onScaleBegin(ScaleGestureDetector d) { accumulated = 1; return !locked; }
-            @Override public boolean onScale(ScaleGestureDetector d) { accumulated *= d.getScaleFactor(); if (accumulated > 1.08f) { changeSize(1); accumulated = 1; } else if (accumulated < .92f) { changeSize(-1); accumulated = 1; } return true; }
-        }); }
-        @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) { detector.onTouchEvent(e); return super.dispatchTouchEvent(e); }
+    private void changeSize(int delta) {
+        if (locked) { toast("ابتدا قفل اندازه را باز کن."); return; }
+        fontSize = Math.max(12, Math.min(36, fontSize + delta));
+        prefs.edit().putInt("fontSize", fontSize).apply();
+        for (TextView view : messageViews) view.setTextSize(fontSize);
+    }
+    private String highlightKey(Uri uri) { return HIGHLIGHT_PREFIX + uri.toString(); }
+    private void applySavedHighlights(Spannable text, Uri uri) {
+        String saved = prefs.getString(highlightKey(uri), "");
+        if (saved.isEmpty()) return;
+        try {
+            JSONArray highlights = new JSONArray(saved);
+            for (int i = 0; i < highlights.length(); i++) {
+                JSONObject entry = highlights.optJSONObject(i);
+                if (entry == null) continue;
+                int start = entry.optInt("s", -1), end = entry.optInt("e", -1), color = entry.optInt("c", HIGHLIGHT_COLORS[0]);
+                if (start >= 0 && end > start && end <= text.length()) {
+                    text.setSpan(new BackgroundColorSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+    private void saveHighlights(Uri uri, Spannable text) {
+        if (uri == null) return;
+        JSONArray highlights = new JSONArray();
+        for (BackgroundColorSpan span : text.getSpans(0, text.length(), BackgroundColorSpan.class)) {
+            int start = text.getSpanStart(span), end = text.getSpanEnd(span);
+            if (start < 0 || end <= start) continue;
+            try {
+                JSONObject entry = new JSONObject();
+                entry.put("s", start); entry.put("e", end); entry.put("c", span.getBackgroundColor());
+                highlights.put(entry);
+            } catch (Exception ignored) {}
+        }
+        SharedPreferences.Editor editor = prefs.edit();
+        if (highlights.length() == 0) editor.remove(highlightKey(uri));
+        else editor.putString(highlightKey(uri), highlights.toString());
+        editor.apply();
+    }
+    private void transferHighlights(Uri previous, Uri renamed) {
+        if (previous == null || renamed == null || previous.equals(renamed)) return;
+        String saved = prefs.getString(highlightKey(previous), null);
+        if (saved != null) prefs.edit().putString(highlightKey(renamed), saved).remove(highlightKey(previous)).apply();
+    }
+    private int[] activeSelection() {
+        if (activeEditor == null) return null;
+        int start = activeEditor.getSelectionStart(), end = activeEditor.getSelectionEnd();
+        if ((!activeEditor.hasFocus() || start == end) && activeSelectionStart >= 0 && activeSelectionEnd > activeSelectionStart) {
+            start = activeSelectionStart; end = activeSelectionEnd;
+        }
+        if (start < 0 || end < 0 || start == end) return null;
+        return new int[] {Math.min(start, end), Math.max(start, end)};
+    }
+    private void removeHighlights(Spannable text, int start, int end) {
+        BackgroundColorSpan[] spans = text.getSpans(start, end, BackgroundColorSpan.class);
+        for (BackgroundColorSpan span : spans) {
+            int oldStart = text.getSpanStart(span), oldEnd = text.getSpanEnd(span);
+            if (oldStart < 0 || oldEnd <= start || oldStart >= end) continue;
+            int color = span.getBackgroundColor(); text.removeSpan(span);
+            if (oldStart < start) text.setSpan(new BackgroundColorSpan(color), oldStart, start, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (oldEnd > end) text.setSpan(new BackgroundColorSpan(color), end, oldEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+    }
+    private void applyHighlight(int color) {
+        int[] selection = activeSelection();
+        if (activeEditor == null || activeEditItem == null) { toast("ابتدا متن موردنظر را لمس و انتخاب کن."); return; }
+        if (selection == null) { toast("برای هایلایت، اول بخشی از متن را انتخاب کن."); return; }
+        Editable text = activeEditor.getText();
+        removeHighlights(text, selection[0], selection[1]);
+        text.setSpan(new BackgroundColorSpan(color), selection[0], selection[1], Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        saveHighlights(activeEditItem.uri, text);
+        activeSelectionStart = selection[0]; activeSelectionEnd = selection[1];
+        activeEditor.requestFocus(); activeEditor.setSelection(selection[0], selection[1]);
+    }
+    private void clearHighlight() {
+        int[] selection = activeSelection();
+        if (activeEditor == null || activeEditItem == null) { toast("ابتدا متن موردنظر را لمس و انتخاب کن."); return; }
+        if (selection == null) { toast("برای پاک‌کردن هایلایت، متن را انتخاب کن."); return; }
+        Editable text = activeEditor.getText(); removeHighlights(text, selection[0], selection[1]);
+        saveHighlights(activeEditItem.uri, text);
+        activeSelectionStart = selection[0]; activeSelectionEnd = selection[1];
+        activeEditor.requestFocus(); activeEditor.setSelection(selection[0], selection[1]);
+    }
+    private void saveMessageEdits(Runnable afterSave) {
+        if (savingEdits) return;
+        if (editDrafts.isEmpty()) {
+            controls = false; activeEditor = null; activeEditItem = null;
+            if (afterSave != null) afterSave.run(); else render();
+            return;
+        }
+        List<TextWrite> writes = new ArrayList<>();
+        for (EditDraft draft : editDrafts) {
+            Editable text = draft.editor.getText();
+            saveHighlights(draft.item.uri, text);
+            writes.add(new TextWrite(draft.item.uri, draft.item.name, text.toString()));
+            draft.editor.setEnabled(false);
+        }
+        savingEdits = true;
+        if (saveEditButton != null) { saveEditButton.setEnabled(false); saveEditButton.setText("ذخیره…"); }
+        worker.execute(() -> {
+            String failedName = null;
+            for (TextWrite write : writes) {
+                try (OutputStream out = getContentResolver().openOutputStream(write.uri, "wt")) {
+                    if (out == null) throw new Exception("Cannot open file");
+                    out.write(write.value.getBytes(StandardCharsets.UTF_8)); out.flush();
+                } catch (Exception e) { failedName = write.name; break; }
+            }
+            final String errorName = failedName;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                savingEdits = false;
+                if (errorName == null) {
+                    controls = false; activeEditor = null; activeEditItem = null; editDrafts.clear();
+                    if (afterSave != null) afterSave.run(); else render();
+                    toast("تغییرات پیام‌ها ذخیره شد.");
+                } else {
+                    for (EditDraft draft : editDrafts) draft.editor.setEnabled(true);
+                    if (saveEditButton != null) { saveEditButton.setEnabled(true); saveEditButton.setText("ذخیره"); }
+                    toast("ذخیرهٔ «" + errorName + "» انجام نشد؛ دسترسی نوشتن را بررسی کن.");
+                }
+            });
+        });
     }
     private void loadMessages() {
         final LinearLayout target = body; final List<Item> items = new ArrayList<>(); for (Item i : files) if (i.type == 3) items.add(i);
@@ -416,27 +634,46 @@ public class MainActivity extends Activity {
         });
     }
     private void messageCard(LinearLayout target, Item item, String content) {
-        LinearLayout card = column(); card.setPadding(dp(17), dp(17), dp(17), dp(17)); card.setBackground(shape(surface, border, 20));
-        LinearLayout header = row(); TextView name = text(item.name, 13, accent, true); name.setMaxLines(1);
+        LinearLayout card = column(); card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setBackground(shape(surface, border, 20));
+        LinearLayout header = row(); TextView name = text(item.name, 14, accent, true); name.setMaxLines(1);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END); header.addView(name, widthWeight());
-        TextView rename = action("✎", false, () -> renameFile(item));
-        rename.setPadding(dp(8), dp(7), dp(8), dp(7)); rename.setContentDescription("تغییر نام " + item.name);
-        header.addView(rename);
-        if (controls && content != null) header.addView(action("ویرایش", false, () -> editMessage(item, content))); card.addView(header); space(card, 13);
-        TextView txt = text(content == null ? "خواندن این فایل ممکن نبود (حداکثر حجم هر متن ۵ مگابایت است)." : content, fontSize, content == null ? muted : ink, false);
-        txt.setTextIsSelectable(true); txt.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG); txt.setGravity((alignment == 1 ? Gravity.CENTER : alignment == 2 ? Gravity.LEFT : Gravity.RIGHT) | Gravity.TOP); txt.setLineSpacing(0, lineSpacing); card.addView(txt); messageViews.add(txt);
-        target.addView(card); space(target, 12);
-    }
-    private void editMessage(Item item, String original) {
-        EditText edit = new EditText(this); edit.setText(original); edit.setTextSize(fontSize); edit.setTextColor(ink); edit.setBackgroundColor(surface); edit.setGravity(Gravity.TOP | Gravity.RIGHT); edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES); edit.setMinLines(5); edit.setMaxLines(15);
-        dialogBuilder().setTitle("ویرایش " + item.name).setView(edit).setNegativeButton("انصراف", null).setPositiveButton("ذخیره", (dialog, which) -> {
-            String value = edit.getText().toString(); worker.execute(() -> {
-                try (OutputStream out = getContentResolver().openOutputStream(item.uri, "wt")) {
-                    if (out == null) throw new Exception("Cannot open file"); out.write(value.getBytes(StandardCharsets.UTF_8)); out.flush();
-                    runOnUiThread(() -> { toast("پیام ذخیره شد."); if (page.equals("3")) render(); });
-                } catch (Exception e) { runOnUiThread(() -> toast("ذخیره ممکن نشد؛ دسترسی نوشتن پوشه را بررسی کن.")); }
+        if (!controls) header.addView(toolbarButton("✎", "تغییر نام " + item.name, () -> renameFile(item)));
+        card.addView(header); space(card, 11);
+
+        if (content == null) {
+            TextView unavailable = text("خواندن این فایل ممکن نبود (حداکثر حجم هر متن ۵ مگابایت است).", 14, muted, false);
+            unavailable.setGravity(Gravity.RIGHT | Gravity.TOP); card.addView(unavailable);
+        } else if (controls) {
+            EditText editor = new EditText(this);
+            editor.setTextSize(fontSize); editor.setTextColor(ink); editor.setBackground(shape(surface, border, 15));
+            editor.setPadding(dp(13), dp(12), dp(13), dp(12));
+            editor.setGravity(messageGravity()); editor.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
+            editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
+            editor.setHorizontallyScrolling(false); editor.setMinLines(4); editor.setLineSpacing(0, lineSpacing);
+            editor.setText(content); applySavedHighlights(editor.getText(), item.uri);
+            editor.setOnFocusChangeListener((view, hasFocus) -> {
+                if (hasFocus) { activeEditor = editor; activeEditItem = item; }
+                else if (activeEditor == editor) {
+                    activeSelectionStart = editor.getSelectionStart(); activeSelectionEnd = editor.getSelectionEnd();
+                }
             });
-        }).show();
+            editor.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable editable) { saveHighlights(item.uri, editable); }
+            });
+            messageViews.add(editor); editDrafts.add(new EditDraft(item, editor)); card.addView(editor);
+        } else {
+            TextView display = text("", fontSize, ink, false);
+            SpannableString displayText = new SpannableString(content); applySavedHighlights(displayText, item.uri);
+            display.setText(displayText);
+            display.setTextIsSelectable(false); display.setFocusable(false); display.setClickable(false);
+            display.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG); display.setGravity(messageGravity());
+            display.setLineSpacing(0, lineSpacing); messageViews.add(display); card.addView(display);
+        }
+        target.addView(card); space(target, 12);
     }
     private String readText(Uri uri) throws Exception {
         try (InputStream in = getContentResolver().openInputStream(uri); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
@@ -497,5 +734,5 @@ public class MainActivity extends Activity {
         try { startActivity(intent); } catch (ActivityNotFoundException | SecurityException e) { toast("برنامه‌ای برای باز کردن این فایل پیدا نشد."); }
     }
     private void toast(String value) { Toast.makeText(this, value, Toast.LENGTH_LONG).show(); }
-    @Override public void onBackPressed() { if (!page.equals("home")) { page = "home"; render(); } else super.onBackPressed(); }
+    @Override public void onBackPressed() { if (!page.equals("home")) goHomeFromCategory(); else super.onBackPressed(); }
 }
