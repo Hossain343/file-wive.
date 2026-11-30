@@ -6,20 +6,25 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.text.InputType;
+import android.util.Size;
 import android.view.Gravity;
 import android.view.ScaleGestureDetector;
 import android.view.View;
-import android.view.WindowInsets;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -44,6 +49,7 @@ public class MainActivity extends Activity {
     private static final int PICK_FOLDER = 12;
     private static final int MAX_TEXT_BYTES = 5 * 1024 * 1024;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService previewWorker = Executors.newFixedThreadPool(2);
     private final List<Item> files = new ArrayList<>();
     private final List<TextView> messageViews = new ArrayList<>();
     private SharedPreferences prefs;
@@ -63,7 +69,9 @@ public class MainActivity extends Activity {
     private static final Set<String> AUDIO = new HashSet<>(Arrays.asList("ogg", "oga", "opus", "mp3", "m4a", "wav", "flac", "aac"));
 
     static class Item {
-        final Uri uri; final String name; final int type;
+        Uri uri;
+        String name;
+        final int type;
         Item(Uri uri, String name, int type) { this.uri = uri; this.name = name; this.type = type; }
     }
 
@@ -85,7 +93,7 @@ public class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out); out.putString("page", page); out.putBoolean("controls", controls);
     }
-    @Override protected void onDestroy() { super.onDestroy(); worker.shutdownNow(); }
+    @Override protected void onDestroy() { super.onDestroy(); worker.shutdownNow(); previewWorker.shutdownNow(); }
     private int dp(float n) { return (int)(getResources().getDisplayMetrics().density * n + .5f); }
     private void colors() {
         bg = Color.parseColor(dark ? "#101C1C" : "#F8F8F2");
@@ -116,6 +124,10 @@ public class MainActivity extends Activity {
         t.setBackground(shape(filled ? accent : soft, Color.TRANSPARENT, 15));
         t.setOnClickListener(v -> callback.run()); return t;
     }
+    private AlertDialog.Builder dialogBuilder() {
+        int theme = dark ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert;
+        return new AlertDialog.Builder(this, theme);
+    }
     private void space(LinearLayout parent, int h) { View v = new View(this); parent.addView(v, new LinearLayout.LayoutParams(1, dp(h))); }
     private LinearLayout.LayoutParams widthWeight() { return new LinearLayout.LayoutParams(0, -2, 1); }
     private void render() {
@@ -132,27 +144,55 @@ public class MainActivity extends Activity {
         LinearLayout shell = column(); shell.setPadding(dp(24), dp(18), dp(24), dp(24));
         ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true); scroll.addView(shell); root.addView(scroll);
         LinearLayout top = row();
-        LinearLayout brand = column(); brand.addView(text("باقلوا", 27, ink, true)); brand.addView(text("گوشه‌ی آرام فایل‌های شما", 12, muted, false));
-        top.addView(brand, widthWeight()); top.addView(action(dark ? "☀  روز" : "☾  شب", false, () -> { dark = !dark; prefs.edit().putBoolean("dark", dark).apply(); render(); })); shell.addView(top);
-        space(shell, 30);
-        TextView eyebrow = text("کتابخانه‌ی شخصی", 13, accent, true); shell.addView(eyebrow);
-        space(shell, 6); shell.addView(text("همه چیز، یک‌جا", 27, ink, true));
-        space(shell, 5); shell.addView(text("فایل‌هایت را ساده و مرتب مرور کن.", 14, muted, false));
-        space(shell, 25);
-        LinearLayout location = column(); location.setPadding(dp(18), dp(17), dp(18), dp(17)); location.setBackground(shape(soft, Color.TRANSPARENT, 20));
-        LinearLayout locTop = row(); TextView locTitle = text("⌂   پوشه‌ی باقلوا", 16, ink, true); locTop.addView(locTitle, widthWeight());
-        locTop.addView(action(tree == null ? "انتخاب" : "تغییر", true, this::pickFolder)); location.addView(locTop);
-        space(location, 7);
-        location.addView(text(tree == null ? "برای شروع، پوشه‌ی باقلوا را از حافظه انتخاب کن." : scanning ? "در حال بررسی فایل‌ها…" : "پوشه متصل است · برای به‌روزرسانی لمس کن", 12, muted, false));
-        if (tree != null) location.setOnClickListener(v -> scan()); shell.addView(location); space(shell, 26);
+        LinearLayout brand = column(); brand.addView(text("باقلوا", 27, ink, true));
+        top.addView(brand, widthWeight());
+        TextView settings = action("⚙", false, this::showSettings);
+        settings.setContentDescription("تنظیمات مسیر پوشه");
+        top.addView(settings); gap(top);
+        top.addView(action(dark ? "☀  روز" : "☾  شب", false, () -> {
+            dark = !dark; prefs.edit().putBoolean("dark", dark).apply(); render();
+        }));
+        shell.addView(top);
+        space(shell, 28);
         LinearLayout section = row(); TextView title = text("دسته‌بندی‌ها", 18, ink, true); section.addView(title, widthWeight());
         section.addView(text("۴ مجموعه", 12, muted, false)); shell.addView(section); space(shell, 13);
         for (int i = 0; i < TYPES.length; i += 2) {
             LinearLayout r = row();
-            r.addView(homeCard(i), widthWeight()); View gap = new View(this); r.addView(gap, new LinearLayout.LayoutParams(dp(12), 1)); r.addView(homeCard(i + 1), widthWeight());
+            r.addView(homeCard(i), widthWeight()); View cardGap = new View(this); r.addView(cardGap, new LinearLayout.LayoutParams(dp(12), 1)); r.addView(homeCard(i + 1), widthWeight());
             shell.addView(r); space(shell, 12);
         }
         space(shell, 10); TextView footer = text("با حوصله، برای لحظه‌های شما  ✳", 12, muted, false); footer.setGravity(Gravity.CENTER); shell.addView(footer);
+    }
+    private void showSettings() {
+        String currentPath = tree == null ? "هنوز مسیری انتخاب نشده است." : "مسیر فعلی:\n" + selectedFolderName();
+        AlertDialog.Builder dialog = dialogBuilder()
+                .setTitle("تنظیمات")
+                .setMessage(currentPath)
+                .setPositiveButton(tree == null ? "انتخاب مسیر" : "تغییر مسیر", (d, which) -> pickFolder())
+                .setNegativeButton("بستن", null);
+        if (tree != null) dialog.setNeutralButton("حذف مسیر", (d, which) -> clearFolder());
+        dialog.show();
+    }
+    private String selectedFolderName() {
+        try {
+            String documentId = DocumentsContract.getTreeDocumentId(tree);
+            int separator = documentId.indexOf(':');
+            String path = separator >= 0 ? documentId.substring(separator + 1) : documentId;
+            if (path.isEmpty()) return "ریشه‌ی حافظه‌ی انتخاب‌شده";
+            return "/" + path.replace(':', '/');
+        } catch (Exception e) {
+            return "پوشه‌ی ذخیره‌شده";
+        }
+    }
+    private void clearFolder() {
+        Uri previous = tree;
+        tree = null; scanning = false; scanGeneration++; files.clear(); page = "home";
+        prefs.edit().remove("tree").apply();
+        if (previous != null) {
+            try { getContentResolver().releasePersistableUriPermission(previous, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION); }
+            catch (SecurityException ignored) {}
+        }
+        render();
     }
     private View homeCard(int index) {
         LinearLayout card = column(); card.setPadding(dp(17), dp(17), dp(17), dp(17)); card.setBackground(shape(surface, border, 20));
@@ -178,7 +218,7 @@ public class MainActivity extends Activity {
         ScrollView scroll = type == 3 ? new ZoomScroll() : new ScrollView(this);
         scroll.setFillViewport(true); body = column(); body.setPadding(dp(20), dp(12), dp(20), dp(28)); scroll.addView(body); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         if (scanning) { empty("در حال بررسی فایل‌ها…", "کمی صبر کن."); return; }
-        if (tree == null) { empty("هنوز پوشه‌ای انتخاب نشده", "از صفحه‌ی اصلی پوشه‌ی باقلوا را انتخاب کن."); return; }
+        if (tree == null) { empty("هنوز پوشه‌ای انتخاب نشده", "از تنظیمات، مسیر پوشه‌ی باقلوا را انتخاب کن."); return; }
         if (count(type) == 0) { empty("اینجا هنوز خالی است", "فایلی در این دسته پیدا نشد."); return; }
         if (type == 3) loadMessages(); else for (Item item : files) if (item.type == type) fileCard(item);
     }
@@ -189,9 +229,160 @@ public class MainActivity extends Activity {
     }
     private void fileCard(Item item) {
         LinearLayout card = row(); card.setPadding(dp(14), dp(14), dp(14), dp(14)); card.setBackground(shape(surface, border, 18));
-        TextView icon = text(SYMBOLS[item.type], 21, accent, true); icon.setGravity(Gravity.CENTER); icon.setBackground(shape(soft, Color.TRANSPARENT, 13)); card.addView(icon, new LinearLayout.LayoutParams(dp(46), dp(46)));
-        LinearLayout info = column(); info.setPadding(dp(12), 0, dp(12), 0); TextView name = text(item.name, 15, ink, true); name.setMaxLines(2); info.addView(name); info.addView(text(extension(item.name).toUpperCase(Locale.ROOT) + "  ·  باز کردن با برنامهٔ دیگر", 11, muted, false)); card.addView(info, widthWeight());
-        card.addView(text("‹", 25, muted, false)); card.setOnClickListener(v -> open(item)); body.addView(card); space(body, 10);
+        FrameLayout preview = new FrameLayout(this);
+        preview.setBackground(shape(soft, Color.TRANSPARENT, 13)); preview.setClipToOutline(true);
+        ImageView image = new ImageView(this); image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        preview.addView(image, new FrameLayout.LayoutParams(-1, -1));
+        TextView placeholder = text(SYMBOLS[item.type], 23, accent, true); placeholder.setGravity(Gravity.CENTER);
+        placeholder.setBackground(shape(soft, Color.TRANSPARENT, 13));
+        preview.addView(placeholder, new FrameLayout.LayoutParams(-1, -1));
+        TextView playBadge = text("▶", 11, Color.WHITE, true); playBadge.setGravity(Gravity.CENTER);
+        playBadge.setBackground(shape(Color.argb(210, 22, 36, 31), Color.TRANSPARENT, 20));
+        playBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.BOTTOM | Gravity.END);
+        badgeParams.setMargins(0, 0, dp(5), dp(5)); preview.addView(playBadge, badgeParams);
+        preview.setContentDescription("پیش‌نمایش " + item.name);
+        card.addView(preview, new LinearLayout.LayoutParams(dp(72), dp(72)));
+        loadPreview(item, image, placeholder, playBadge);
+
+        LinearLayout info = column(); info.setPadding(dp(12), 0, dp(12), 0);
+        LinearLayout nameRow = row(); TextView name = text(item.name, 15, ink, true); name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END); nameRow.addView(name, widthWeight());
+        TextView rename = action("✎", false, () -> renameFile(item));
+        rename.setPadding(dp(8), dp(7), dp(8), dp(7)); rename.setContentDescription("تغییر نام " + item.name);
+        nameRow.addView(rename); info.addView(nameRow);
+        info.addView(text(extension(item.name).toUpperCase(Locale.ROOT) + "  ·  لمس برای باز کردن", 11, muted, false));
+        card.addView(info, widthWeight()); card.addView(text("‹", 25, muted, false));
+        card.setOnClickListener(v -> open(item)); body.addView(card); space(body, 10);
+    }
+    private void loadPreview(Item item, ImageView image, TextView placeholder, TextView playBadge) {
+        final Uri source = item.uri; final int type = item.type; final String key = source.toString();
+        image.setTag(key);
+        previewWorker.execute(() -> {
+            Bitmap bitmap = createPreview(type, source);
+            if (bitmap == null) return;
+            runOnUiThread(() -> {
+                if (isFinishing() || image.getWindowToken() == null || !key.equals(image.getTag())) {
+                    if (!bitmap.isRecycled()) bitmap.recycle();
+                    return;
+                }
+                image.setImageBitmap(bitmap); placeholder.setVisibility(View.GONE);
+                if (type == 0) playBadge.setVisibility(View.VISIBLE);
+            });
+        });
+    }
+    private Bitmap createPreview(int type, Uri source) {
+        int targetSize = dp(160);
+        if (type == 1) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try { return getContentResolver().loadThumbnail(source, new Size(targetSize, targetSize), null); }
+                catch (Exception ignored) {}
+            }
+            return decodeImage(source, targetSize);
+        }
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(this, source);
+            if (type == 0) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    return retriever.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetSize, targetSize);
+                }
+                return scaleBitmap(retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC), targetSize);
+            }
+            byte[] cover = retriever.getEmbeddedPicture();
+            return cover == null ? null : decodeBytes(cover, targetSize);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            try { retriever.release(); } catch (Exception ignored) {}
+        }
+    }
+    private Bitmap decodeImage(Uri source, int targetSize) {
+        try (InputStream input = getContentResolver().openInputStream(source)) {
+            if (input == null) return null;
+            BitmapFactory.Options bounds = new BitmapFactory.Options(); bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeStream(input, null, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = sampleSize(bounds.outWidth, bounds.outHeight, targetSize);
+            try (InputStream data = getContentResolver().openInputStream(source)) {
+                if (data == null) return null;
+                BitmapFactory.Options options = new BitmapFactory.Options(); options.inSampleSize = sample;
+                options.inPreferredConfig = Bitmap.Config.RGB_565;
+                return BitmapFactory.decodeStream(data, null, options);
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+    private Bitmap decodeBytes(byte[] data, int targetSize) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options(); bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, targetSize);
+        options.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeByteArray(data, 0, data.length, options);
+    }
+    private int sampleSize(int width, int height, int targetSize) {
+        int sample = 1;
+        while (Math.max(width / sample, height / sample) > targetSize * 2 && sample < 64) sample *= 2;
+        return sample;
+    }
+    private Bitmap scaleBitmap(Bitmap bitmap, int targetSize) {
+        if (bitmap == null) return null;
+        int longestSide = Math.max(bitmap.getWidth(), bitmap.getHeight());
+        if (longestSide <= targetSize) return bitmap;
+        float scale = targetSize / (float) longestSide;
+        Bitmap scaled = Bitmap.createScaledBitmap(bitmap, Math.max(1, Math.round(bitmap.getWidth() * scale)),
+                Math.max(1, Math.round(bitmap.getHeight() * scale)), true);
+        if (scaled != bitmap) bitmap.recycle();
+        return scaled;
+    }
+    private void renameFile(Item item) {
+        int dot = item.name.lastIndexOf('.');
+        String extension = dot >= 0 ? item.name.substring(dot) : "";
+        String currentBase = dot > 0 ? item.name.substring(0, dot) : item.name;
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
+        input.setText(currentBase); input.setSelection(input.length());
+        AlertDialog dialog = dialogBuilder()
+                .setTitle("تغییر نام فایل")
+                .setMessage(extension.isEmpty() ? "نام جدید را وارد کن." : "پسوند " + extension + " حفظ می‌شود.")
+                .setView(input)
+                .setNegativeButton("انصراف", null)
+                .setPositiveButton("ذخیره", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String base = input.getText().toString().trim();
+            if (base.isEmpty() || base.equals(".") || base.equals("..") || base.contains("/") || base.indexOf((char) 92) >= 0) {
+                toast("نام فایل معتبر نیست."); return;
+            }
+            String newName = base + extension;
+            if (newName.equals(item.name)) { dialog.dismiss(); return; }
+            Uri previousUri = item.uri;
+            worker.execute(() -> {
+                try {
+                    Uri renamed = DocumentsContract.renameDocument(getContentResolver(), previousUri, newName);
+                    if (renamed == null) throw new IllegalStateException("Rename returned no document");
+                    runOnUiThread(() -> {
+                        if (isFinishing()) return;
+                        item.uri = renamed; item.name = newName;
+                        Collections.sort(files, Comparator.comparing(i -> i.name.toLowerCase(Locale.ROOT)));
+                        dialog.dismiss(); render(); toast("نام فایل تغییر کرد.");
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing()) {
+                            if (dialog.isShowing()) dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                            toast("تغییر نام ممکن نشد؛ دسترسی نوشتن پوشه را بررسی کن.");
+                        }
+                    });
+                }
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        }));
+        dialog.show();
     }
     private void messageToolbar() {
         LinearLayout wrap = column(); wrap.setPadding(dp(20), 0, dp(20), dp(8));
@@ -226,7 +417,11 @@ public class MainActivity extends Activity {
     }
     private void messageCard(LinearLayout target, Item item, String content) {
         LinearLayout card = column(); card.setPadding(dp(17), dp(17), dp(17), dp(17)); card.setBackground(shape(surface, border, 20));
-        LinearLayout header = row(); TextView name = text(item.name, 13, accent, true); header.addView(name, widthWeight());
+        LinearLayout header = row(); TextView name = text(item.name, 13, accent, true); name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END); header.addView(name, widthWeight());
+        TextView rename = action("✎", false, () -> renameFile(item));
+        rename.setPadding(dp(8), dp(7), dp(8), dp(7)); rename.setContentDescription("تغییر نام " + item.name);
+        header.addView(rename);
         if (controls && content != null) header.addView(action("ویرایش", false, () -> editMessage(item, content))); card.addView(header); space(card, 13);
         TextView txt = text(content == null ? "خواندن این فایل ممکن نبود (حداکثر حجم هر متن ۵ مگابایت است)." : content, fontSize, content == null ? muted : ink, false);
         txt.setTextIsSelectable(true); txt.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG); txt.setGravity((alignment == 1 ? Gravity.CENTER : alignment == 2 ? Gravity.LEFT : Gravity.RIGHT) | Gravity.TOP); txt.setLineSpacing(0, lineSpacing); card.addView(txt); messageViews.add(txt);
@@ -234,7 +429,7 @@ public class MainActivity extends Activity {
     }
     private void editMessage(Item item, String original) {
         EditText edit = new EditText(this); edit.setText(original); edit.setTextSize(fontSize); edit.setTextColor(ink); edit.setBackgroundColor(surface); edit.setGravity(Gravity.TOP | Gravity.RIGHT); edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES); edit.setMinLines(5); edit.setMaxLines(15);
-        new AlertDialog.Builder(this).setTitle("ویرایش " + item.name).setView(edit).setNegativeButton("انصراف", null).setPositiveButton("ذخیره", (dialog, which) -> {
+        dialogBuilder().setTitle("ویرایش " + item.name).setView(edit).setNegativeButton("انصراف", null).setPositiveButton("ذخیره", (dialog, which) -> {
             String value = edit.getText().toString(); worker.execute(() -> {
                 try (OutputStream out = getContentResolver().openOutputStream(item.uri, "wt")) {
                     if (out == null) throw new Exception("Cannot open file"); out.write(value.getBytes(StandardCharsets.UTF_8)); out.flush();
